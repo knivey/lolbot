@@ -35,13 +35,17 @@ use library\user\Access;
 use library\user\Acl;
 use library\user\engines\ManualEngine;
 use library\user\Flags;
+use library\user\LinkPairing;
 use library\user\ResolveContext;
 use library\user\TargetResolutionException;
 use library\user\TargetResolver;
+use library\user\UserLinkRepo;
 use library\user\UserSystem;
 use lolbot\entities\ChannelFlag;
+use lolbot\entities\Network;
 use lolbot\entities\User as UserEntity;
 use lolbot\entities\UserHostmask;
+use lolbot\entities\UserLink;
 
 global $config;
 
@@ -79,6 +83,32 @@ function argString(\knivey\cmdr\Args $cmdArgs, string $name): ?string
     $val = $cmdArgs[$name];
     \assert(is_string($val) || $val === null);
     return $val;
+}
+
+/**
+ * Resolve the speaking nick to its user entity the PM command family
+ * does (identity service first, entity second — the settings.php
+ * settingsSpeaker idiom, same resolution the cflags granter and the
+ * acl user resolver use): allowCreate true so gated commands
+ * auto-register services identities instead of bouncing a known
+ * account. Null when no identity resolves; callers reply
+ * "auth required".
+ */
+function resolveSpeaker(UserSystem $sys, \Irc\Event\UserEvent $args, \Irc\Client $bot): ?UserEntity
+{
+    $hit = $sys->svc->resolve(new ResolveContext(
+        networkId: $sys->netId(),
+        nick: $args->nick,
+        nickLowered: mb_strtolower($args->nick),
+        identHost: $args->identhost,
+        account: $args->account,
+        client: $bot,
+        allowCreate: true,
+    ));
+    if ($hit === null) {
+        return null;
+    }
+    return $sys->em->find(UserEntity::class, $hit['user_id']);
 }
 
 /**
@@ -300,6 +330,206 @@ function pass(\Irc\Event\UserEvent $args, \Irc\Client $bot, \knivey\cmdr\Args $c
     $user->passHash = ManualEngine::hashPassword(argString($cmdArgs, 'new') ?? '');
     $sys->em->flush();
     $bot->pm($args->nick, "password updated");
+}
+
+/**
+ * The bundle's link repo, null when the wiring did not provide one
+ * (production always wires it via UserSystemFactory; direct test
+ * constructions may not) — link commands reply "user system not
+ * ready" in that case, the same incomplete-wiring refusal
+ * resolveUserSystem produces.
+ */
+function linkRepo(UserSystem $sys): ?UserLinkRepo
+{
+    return $sys->repos->links;
+}
+
+/**
+ * Network name for a network id (link rows and redeemed pairing
+ * shapes carry only the id), with a stable fallback for the
+ * unreachable deleted-network case.
+ */
+function networkName(UserSystem $sys, int $networkId): string
+{
+    $net = $sys->em->find(Network::class, $networkId);
+    return $net instanceof Network ? $net->name : "network $networkId";
+}
+
+/**
+ * Creation date of the link row pairing two users (either order),
+ * null when no row exists — the "linked since" the .links reply
+ * shows.
+ */
+function linkCreated(UserSystem $sys, int $userA, int $userB): ?\DateTimeImmutable
+{
+    [$a, $b] = $userA < $userB ? [$userA, $userB] : [$userB, $userA];
+    $row = $sys->em->getRepository(UserLink::class)->findOneBy(['user_a' => $a, 'user_b' => $b]);
+    return $row instanceof UserLink ? $row->created : null;
+}
+
+/**
+ * Cross-network pairing handshake (#135): with no code argument the
+ * resolved speaker's account is issued a single-use 6-char code
+ * (NOTICE to the nick, 15-minute expiry); with a code the speaker's
+ * row is linked to the row that issued it. Multiple pending codes
+ * per account are allowed (deliberate: each is single-use with its
+ * own expiry, so a re-issue never silently invalidates an older
+ * code). The pairing side gets no push in v1 — the confirm points
+ * the redeemer at .links, which is also the pairing side's
+ * confirm-on-next-contact. Refusals (self, already linked, vanished
+ * origin row) peek before redeeming so a refused code is never
+ * burned; redeem itself deletes only on success.
+ */
+#[PrivCmd("link")]
+#[Syntax("[code]")]
+function link(\Irc\Event\UserEvent $args, \Irc\Client $bot, \knivey\cmdr\Args $cmdArgs): void
+{
+    $sys = resolveUserSystem($bot);
+    if ($sys === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    $user = resolveSpeaker($sys, $args, $bot);
+    if ($user === null) {
+        $bot->pm($args->nick, "auth required");
+        return;
+    }
+    $code = argString($cmdArgs, 'code');
+    if ($code === null) {
+        // issue path: the code is proof of control of THIS identity
+        $issued = LinkPairing::issue($sys->netId(), $user->id, $user->name);
+        $bot->notice($args->nick, "your pairing code: $issued");
+        $bot->pm($args->nick, "code issued — authenticate on the other network and PM me: .link $issued (expires in 15 minutes)");
+        return;
+    }
+
+    $repo = linkRepo($sys);
+    if ($repo === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    // the store is synchronous, so peek -> checks -> redeem cannot
+    // interleave with another redemption of the same code
+    $origin = LinkPairing::peek($code);
+    if ($origin === null) {
+        $bot->pm($args->nick, "unknown or expired code");
+        return;
+    }
+    if ($origin['user_id'] === $user->id) {
+        $bot->pm($args->nick, "that code was issued by this account — pair two different accounts");
+        return;
+    }
+    $originUser = $sys->em->find(UserEntity::class, $origin['user_id']);
+    if (!$originUser instanceof UserEntity) {
+        // the issuing row vanished inside the 15-minute window
+        $bot->pm($args->nick, "the account that issued that code no longer exists");
+        return;
+    }
+    if ($repo->areLinked($origin['user_id'], $user->id)) {
+        $bot->pm($args->nick, "already linked with {$origin['account']}");
+        return;
+    }
+    $redeemed = LinkPairing::redeem($code, $sys->netId(), $user->id);
+    if ($redeemed === null) {
+        // only reachable when expiry landed between peek and redeem
+        $bot->pm($args->nick, "unknown or expired code");
+        return;
+    }
+    $repo->link($origin['user_id'], $user->id, $user->name);
+    $bot->pm($args->nick, "linked with {$origin['account']} on " . networkName($sys, $origin['network_id'])
+        . " — tell them to run .links");
+}
+
+/**
+ * List the caller's direct link partners: network, account name,
+ * linked-since (spec §User flow 3). Direct partners only — a
+ * partner's own partners never appear (v1 has no transitive
+ * evaluation). Empty list gets the "no linked accounts" line.
+ */
+#[PrivCmd("links")]
+function links(\Irc\Event\UserEvent $args, \Irc\Client $bot, \knivey\cmdr\Args $cmdArgs): void
+{
+    $sys = resolveUserSystem($bot);
+    if ($sys === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    $user = resolveSpeaker($sys, $args, $bot);
+    if ($user === null) {
+        $bot->pm($args->nick, "auth required");
+        return;
+    }
+    $repo = linkRepo($sys);
+    if ($repo === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    $partners = $repo->partnersOf($user->id);
+    if ($partners === []) {
+        $bot->pm($args->nick, "no linked accounts");
+        return;
+    }
+    foreach ($partners as $partner) {
+        // partnersOf's interface promise is loose objects; the repo
+        // contract hydrates User entities — skip anything else
+        if (!$partner instanceof UserEntity) {
+            continue;
+        }
+        $since = linkCreated($sys, $user->id, $partner->id);
+        $sinceText = $since !== null ? $since->format('Y-m-d') : 'unknown';
+        $bot->pm($args->nick, "linked: {$partner->name} on " . networkName($sys, $partner->network_id)
+            . " (since $sinceText)");
+    }
+}
+
+/**
+ * Remove a direct link by partner name; either side may unlink, so
+ * matching the CALLER's partners covers both directions (spec
+ * §User flow 4). A name matching several partners (the same account
+ * name on different networks) lists the candidates with their
+ * networks instead of guessing; the removal is immediate, the next
+ * flag check reflects it.
+ */
+#[PrivCmd("unlink")]
+#[Syntax("<name>")]
+function unlink(\Irc\Event\UserEvent $args, \Irc\Client $bot, \knivey\cmdr\Args $cmdArgs): void
+{
+    $sys = resolveUserSystem($bot);
+    if ($sys === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    $user = resolveSpeaker($sys, $args, $bot);
+    if ($user === null) {
+        $bot->pm($args->nick, "auth required");
+        return;
+    }
+    $repo = linkRepo($sys);
+    if ($repo === null) {
+        $bot->pm($args->nick, "user system not ready");
+        return;
+    }
+    $name = mb_strtolower(argString($cmdArgs, 'name') ?? '');
+    $matches = [];
+    foreach ($repo->partnersOf($user->id) as $partner) {
+        if ($partner instanceof UserEntity && $partner->nameLowered === $name) {
+            $matches[] = $partner;
+        }
+    }
+    if ($matches === []) {
+        $bot->pm($args->nick, 'no linked account named ' . (argString($cmdArgs, 'name') ?? ''));
+        return;
+    }
+    if (count($matches) > 1) {
+        $bot->pm($args->nick, "multiple linked accounts match that name:");
+        foreach ($matches as $partner) {
+            $bot->pm($args->nick, "linked: {$partner->name} on " . networkName($sys, $partner->network_id));
+        }
+        return;
+    }
+    $partner = $matches[0];
+    $repo->unlink($user->id, $partner->id);
+    $bot->pm($args->nick, "unlinked from {$partner->name} on " . networkName($sys, $partner->network_id));
 }
 
 //flags are acls in Access
