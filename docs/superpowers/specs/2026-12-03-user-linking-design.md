@@ -89,10 +89,10 @@ row + expiry). A restart drops pending pairings — a user just re-runs
 
 ## Admin flow (CLI)
 
-- `user:link <netA>:<account> <netB>:<account>` — creates the link
+- `user:link <networkA> <nameA> <networkB> <nameB>` — creates the link
   directly (both accounts must exist; rows resolved by account name per
   network). `created_by: 'cli'`.
-- `user:unlink <netA>:<account> <netB>:<account>` — removes it.
+- `user:unlink <networkA> <nameA> <networkB> <nameB>` — removes it.
 - The CLI is the override for headless cases and the audit/remedy surface
   for the pairing-code risk above.
 
