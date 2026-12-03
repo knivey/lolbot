@@ -54,7 +54,11 @@ schema change to any existing table.
   `Access::userHasFlag` / `Access::allowed` network tier) checks X's own
   flags ∪ the flags of every direct partner. Channel-union gates (`.cflags`
   granter gate, `Acl` middleware channel path) inherit this automatically
-  because they build on the network tier.
+  because they build on the network tier. **v1 exclusion (ruled
+  2026-12-03):** the `network_only` settings write gate in `.set`
+  (settings.php) checks the LOCAL user only — that surface is
+  operator-controlled by design, and a partner admin's escalation path is
+  the deliberate two-step via setflags.
 - **User settings: cascade.** `SettingsStore` user-tier reads resolve:
   local row first, then direct partners in link-creation order (ascending
   `user_links.id`), first non-default value wins, then the definition
