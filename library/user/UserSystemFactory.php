@@ -47,7 +47,8 @@ class UserSystemFactory
         $users = new DoctrineUserRepo($this->em);
         $masks = new DoctrineUserHostmaskRepo($this->em);
         $channelFlags = new DoctrineChannelFlagRepo($this->em);
-        $repos = new UserRepos($users, $masks, $channelFlags);
+        $links = new DoctrineUserLinkRepo($this->em);
+        $repos = new UserRepos($users, $masks, $channelFlags, $links);
         $repos->network = $network;
 
         // vhost patterns ship name-keyed (EngineConfig::defaultPatterns);
