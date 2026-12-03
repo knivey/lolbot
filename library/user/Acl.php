@@ -83,7 +83,15 @@ class Acl implements MiddlewareAttribute
             $union = array_merge(Access::flagArray($user), is_object($grant) && is_array($grant->flags ?? null) ? $grant->flags : []);
             // the superadmin before-hook bypasses channel checks too (owner
             // can never be locked out) — same gate rule as network scope
-            if (!Access::beforeAllows($user, $req) && !Flags::passes($union, $flag)) {
+            // Linked identities (#135): a direct partner's network-tier
+            // flags satisfy the requester's gate too — local check first
+            // (the union above), partners second; the user's own channel
+            // grant stays local (only it was merged into $union)
+            if (
+                !Access::beforeAllows($user, $req)
+                && !Flags::passes($union, $flag)
+                && !self::linkedPartnerAllows($us, $user, $flag)
+            ) {
                 return "access denied";
             }
             return $next($req);
@@ -93,9 +101,40 @@ class Acl implements MiddlewareAttribute
         if (!is_object($user)) {
             return "auth required";
         }
-        if (!Access::allowed($flag, $user, $req)) {
+        if (!Access::allowed($flag, $user, $req)
+            && !self::linkedPartnerAllows(self::eventUserSystem($event), $user, $flag)
+        ) {
             return "access denied";
         }
         return $next($req);
+    }
+
+    /**
+     * The user-system bundle the request's UserEvent sender carries
+     * (the same client the channel path reads its bundle from), null
+     * when the request carries no user event or the sender has no
+     * bundle wired — no bundle means no link repo to consult.
+     */
+    private static function eventUserSystem(?\Irc\Event\UserEvent $event): ?UserSystem
+    {
+        $sender = $event?->sender;
+        return ($sender instanceof \Irc\Client && $sender->userSystem instanceof UserSystem)
+            ? $sender->userSystem : null;
+    }
+
+    /**
+     * Linked-identity union clause (#135): true when any direct partner
+     * of the requesting user carries $flag — the partner's NETWORK-tier
+     * flags; channel grants never cross a link. False whenever there is
+     * no bundle to consult or the resolved user is not a User entity,
+     * so unlinked users (and stub user shapes) behave exactly as
+     * before the link feature existed.
+     */
+    private static function linkedPartnerAllows(?UserSystem $us, object $user, string $flag): bool
+    {
+        if ($us === null || !$user instanceof \lolbot\entities\User) {
+            return false;
+        }
+        return Access::anyHasFlag($us->linkedUsers($user), $flag);
     }
 }

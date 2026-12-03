@@ -510,7 +510,12 @@ function cflags(\Irc\Event\ChatEvent $args, \Irc\Client $bot, \knivey\cmdr\Args 
         // the superadmin before-hook bypasses the channel-union check
         // too (owner can never be locked out) — checked first, same
         // gate rule and order as Acl::middleware's channel path
-        if (Flags::defined($flag) && !Access::beforeAllows($granter) && !Flags::passes($granterUnion, $flag)) {
+        // Linked identities (#135): a direct partner's network-tier
+        // flags satisfy the granter gate too — local union first
+        // (above), partners second; the granter's own channel grant
+        // stays local ($granterUnion above already holds it)
+        if (Flags::defined($flag) && !Access::beforeAllows($granter) && !Flags::passes($granterUnion, $flag)
+            && !Access::anyHasFlag($sys->linkedUsers($granter), $flag)) {
             $errors[] = "you can't change {$flag} here";
         }
     }

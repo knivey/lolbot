@@ -4,6 +4,7 @@ namespace library\settings;
 
 use Doctrine\ORM\EntityManager;
 use lolbot\entities\ChannelSetting;
+use lolbot\entities\UserLink;
 use lolbot\entities\UserSetting;
 
 /**
@@ -12,6 +13,10 @@ use lolbot\entities\UserSetting;
  * Resolution order for a channel-scoped read: the exact
  * (network, channel, key) row, then the network tier expressed as the
  * (network, NULL channel, key) row, then the definition default.
+ *
+ * User-tier reads cascade across linked identities (#135): the local
+ * row first, then direct link partners in link-creation order (see
+ * getUserSetting).
  *
  * Adapter-backed definitions (a SettingStorage attached in the registry)
  * own their storage entirely: get/set/clear are routed to the adapter and
@@ -50,7 +55,15 @@ class SettingsStore
     }
 
     /**
-     * @return array{value: bool|int|string, source: 'user'|'default'|'adapter'}
+     * User-tier reads resolve: the local row first, then direct link
+     * partners in link-creation order (ascending user_links.id), first
+     * partner WITH a row for the key wins, then the definition default
+     * (#135 spec §Link semantics). A local .set always overrides.
+     * Adapter-backed definitions do NOT cascade — the adapter branch
+     * below owns the storage and is consulted with the local account
+     * only; a partner's row can never surface through it.
+     *
+     * @return array{value: bool|int|string, source: 'user'|'user (linked)'|'default'|'adapter'}
      */
     public function getUserSetting(int $userId, string $name): array
     {
@@ -69,6 +82,19 @@ class SettingsStore
         ]);
         if ($row !== null) {
             return ['value' => $this->scalar($row->value), 'source' => 'user'];
+        }
+        // linked identities (#135): the local miss cascades to direct
+        // partners in link-creation order; the first partner WITH a row
+        // for the key wins. Runs only on a miss, so a user with a local
+        // row never pays for it
+        foreach ($this->linkedPartnerIds($userId) as $partnerId) {
+            $row = $this->em->getRepository(UserSetting::class)->findOneBy([
+                'user_id' => $partnerId,
+                'settingKey' => $name,
+            ]);
+            if ($row !== null) {
+                return ['value' => $this->scalar($row->value), 'source' => 'user (linked)'];
+            }
         }
         return ['value' => $this->scalar($definition->default), 'source' => 'default'];
     }
@@ -203,6 +229,44 @@ class SettingsStore
     {
         return SettingsRegistry::get($name)
             ?? throw new UnknownSettingException("unknown setting '{$name}'");
+    }
+
+    /**
+     * Direct partners of a user from user_links (both directions of
+     * every pair row), ascending link row id — the user-settings
+     * cascade order (#135). Self never appears (link() refuses
+     * self-pairs). Called only after the local row missed, so unlinked
+     * users pay exactly one empty lookup.
+     *
+     * @return list<int>
+     */
+    private function linkedPartnerIds(int $userId): array
+    {
+        $rows = $this->em->createQueryBuilder()
+            ->select('l')
+            ->from(UserLink::class, 'l')
+            ->where('l.user_a = :uid OR l.user_b = :uid')
+            ->orderBy('l.id', 'ASC')
+            ->setParameter('uid', $userId)
+            ->getQuery()
+            ->getResult();
+        $partners = [];
+        // getResult() is untyped (mixed) in doctrine/orm 3; narrow for
+        // the declared return — the query can only yield UserLink rows
+        if (is_array($rows)) {
+            foreach ($rows as $row) {
+                if (!$row instanceof UserLink) {
+                    continue;
+                }
+                $partner = $row->user_a === $userId ? $row->user_b : $row->user_a;
+                // unreachable: link() refuses self-pairs, but the self
+                // row must never cascade anyway
+                if ($partner !== $userId) {
+                    $partners[] = $partner;
+                }
+            }
+        }
+        return $partners;
     }
 
     /**

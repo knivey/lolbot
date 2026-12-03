@@ -108,4 +108,23 @@ class Access {
     {
         return Flags::passes(self::flagArray($user), $flag);
     }
+
+    /**
+     * Linked-identity helper (#135): true if any of the user objects
+     * carries $flag, each checked via userHasFlag's registry semantics
+     * (group-aware, 'admin' grants '*'). An empty list — no links, no
+     * link repo wired — carries nothing. Non-object entries are
+     * ignored, matching the defensive reads the rest of Access does.
+     *
+     * @param array<int, mixed> $users
+     */
+    public static function anyHasFlag(array $users, string $flag): bool
+    {
+        foreach ($users as $user) {
+            if (is_object($user) && self::userHasFlag($user, $flag)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

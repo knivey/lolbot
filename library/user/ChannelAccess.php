@@ -30,6 +30,14 @@ class ChannelAccess
             Access::flagArray($user),
             $grant !== null ? Access::flagArray($grant) : [],
         );
-        return Flags::passes($union, $flag);
+        // local check first: own network flags union own channel grant
+        // ($union). Linked identities (#135) extend only the network-tier
+        // leg — a direct partner's network flags satisfy the gate — while
+        // channel grants stay local: only the user's own grant row was
+        // merged above, and the partner clause below reads network flags
+        // only. Flags::passes is monotone over flag sets, so checking the
+        // partners separately is the same as merging them into $union.
+        return Flags::passes($union, $flag)
+            || ($user instanceof \lolbot\entities\User && Access::anyHasFlag($us->linkedUsers($user), $flag));
     }
 }

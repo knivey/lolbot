@@ -57,4 +57,32 @@ final class UserSystem
         $result = $q->getOneOrNullResult();
         return $result instanceof \lolbot\entities\Channel ? $result : null;
     }
+
+    /**
+     * Direct partners of $user via the link repo (spec §Link
+     * semantics): direct only — a partner's own partners are never
+     * included, so A↔B and B↔C gives A nothing from C — in ascending
+     * link-row id order, the cascade order. Empty whenever the bundle
+     * has no link repo wired or the user has no link rows, so gates
+     * fall back to the local user's flags alone.
+     *
+     * @return list<\lolbot\entities\User>
+     */
+    public function linkedUsers(\lolbot\entities\User $user): array
+    {
+        $links = $this->repos->links;
+        if ($links === null) {
+            return [];
+        }
+        $partners = [];
+        // partnersOf's interface promise is loose objects; the repo
+        // contract hydrates User entities — narrow for the declared
+        // return the same way channelByName narrows its result
+        foreach ($links->partnersOf($user->id) as $partner) {
+            if ($partner instanceof \lolbot\entities\User) {
+                $partners[] = $partner;
+            }
+        }
+        return $partners;
+    }
 }
