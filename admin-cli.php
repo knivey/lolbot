@@ -60,6 +60,11 @@ $application->add(new cli_cmds\user_show());
 $application->add(new cli_cmds\user_del());
 $application->add(new cli_cmds\user_link());
 $application->add(new cli_cmds\user_unlink());
+$application->add(new cli_cmds\user_hostmask_add());
+$application->add(new cli_cmds\user_hostmask_del());
+$application->add(new cli_cmds\user_hostmask_list());
+$application->add(new cli_cmds\user_paranoid());
+$application->add(new cli_cmds\user_pass());
 
 $application->add(new cli_cmds\showdb());
 $application->add(new cli_cmds\service_get());
