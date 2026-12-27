@@ -12,9 +12,28 @@ use scripts\script_base;
 use simplehtmldom\HtmlDocument;
 
 class twitter extends script_base {
+    private const LAST_EDITED_PREFIX = 'Last edited ';
+
     public function setEventProvider(OrderedProviderInterface $eventProvider): void
     {
         $eventProvider->addListener($this->handleEvents(...));
+    }
+
+    /**
+     * Parse the plaintext of nitter's p.tweet-published element.
+     * Nitter renders edited tweets as "Last edited <date>" instead of a
+     * plain publish date, so strip that prefix before handing it to Carbon.
+     *
+     * @return array{0: Carbon, 1: bool} the parsed date and whether the tweet was edited
+     */
+    public static function parsePublished(string $published): array
+    {
+        $edited = str_starts_with($published, self::LAST_EDITED_PREFIX);
+        if ($edited) {
+            $published = substr($published, strlen(self::LAST_EDITED_PREFIX));
+        }
+        $published = str_replace("· ", "", $published);
+        return [Carbon::createFromTimeString($published, 'utc'), $edited];
     }
 
     function handleEvents(UrlEvent $event): void
@@ -74,14 +93,12 @@ class twitter extends script_base {
                     $this->logger->notice("couldnt understand response");
                     return;
                 }
-                $date = $mainTweet->find("p.tweet-published", 0)->plaintext;
-                $date = str_replace("· ", "", $date);
-                $date = Carbon::createFromTimeString($date, 'utc');
+                [$date, $edited] = self::parsePublished($mainTweet->find("p.tweet-published", 0)->plaintext);
                 $ago = $date->shortRelativeToNowDiffForHumans(null, 3);
                 $like_count = $mainTweet->find('span.icon-heart', 0)->parent()->plaintext;
                 $reply_count = $mainTweet->find('span.icon-comment', 0)->parent()->plaintext;
 
-                $event->reply("[X.com] $ago $user tweeted: $text | {$like_count} likes, {$reply_count} replies");
+                $event->reply("[X.com] $ago $user tweeted: $text" . ($edited ? " (edited)" : "") . " | {$like_count} likes, {$reply_count} replies");
             } catch (\Exception $e) {
                 echo "X.com exception {$e->getMessage()}\n";
                 return;
