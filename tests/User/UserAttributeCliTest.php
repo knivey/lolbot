@@ -362,6 +362,27 @@ class UserAttributeCliTest extends TestCase
         $this->assertTrue($fresh->paranoid);
     }
 
+    public function test_paranoid_on_purges_stored_hostmasks(): void
+    {
+        // mirrors the IRC .paranoid on: the property flips AND every
+        // stored mask is dropped, so none keeps resolving through the
+        // hostmask engine on the user's next connect
+        $knivey = $this->makeUser(self::$scratchNetId, 'Knivey');
+        $this->makeHostmask($knivey->id, '*!*@example.com', 'self');
+        $this->makeHostmask($knivey->id, '*!*@zzz.example', 'cli');
+
+        [$code, $out] = $this->runParanoid('user:paranoid ScratchNet Knivey on');
+        $this->assertSame(0, $code, $out);
+        $this->assertStringContainsString('Paranoid is now on for Knivey on ScratchNet', $out);
+        // the success line reports the purge count
+        $this->assertStringContainsString('(2 hostmask(s) removed)', $out);
+
+        $fresh = $this->findUser(self::$scratchNetId, 'Knivey');
+        $this->assertNotNull($fresh);
+        $this->assertTrue($fresh->paranoid);
+        $this->assertSame(0, self::$em->getRepository(UserHostmask::class)->count(['user_id' => $knivey->id]));
+    }
+
     public function test_paranoid_off_flips_property_back(): void
     {
         $knivey = $this->makeUser(self::$scratchNetId, 'Knivey');
@@ -376,6 +397,31 @@ class UserAttributeCliTest extends TestCase
         $fresh = $this->findUser(self::$scratchNetId, 'Knivey');
         $this->assertNotNull($fresh);
         $this->assertFalse($fresh->paranoid);
+    }
+
+    public function test_paranoid_off_leaves_stored_hostmasks_untouched(): void
+    {
+        // mirrors the IRC .paranoid off: the property clears but stored
+        // masks are never touched by the off branch
+        $knivey = $this->makeUser(self::$scratchNetId, 'Knivey');
+        $knivey->paranoid = true;
+        self::$em->persist($knivey);
+        self::$em->flush();
+        $this->makeHostmask($knivey->id, '*!*@example.com', 'self');
+        $this->makeHostmask($knivey->id, '*!*@zzz.example', 'cli');
+
+        [$code, $out] = $this->runParanoid('user:paranoid ScratchNet Knivey off');
+        $this->assertSame(0, $code, $out);
+        $this->assertStringContainsString('Paranoid is now off for Knivey on ScratchNet', $out);
+
+        $fresh = $this->findUser(self::$scratchNetId, 'Knivey');
+        $this->assertNotNull($fresh);
+        $this->assertFalse($fresh->paranoid);
+        // both masks survive the off flip with provenance intact
+        $this->assertSame(2, self::$em->getRepository(UserHostmask::class)->count(['user_id' => $knivey->id]));
+        $row = $this->findHostmask($knivey->id, '*!*@example.com');
+        $this->assertNotNull($row);
+        $this->assertSame('self', $row->addedBy);
     }
 
     public function test_paranoid_state_is_case_insensitive(): void

@@ -12,6 +12,8 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use lolbot\entities\Network;
 use lolbot\entities\User;
+use lolbot\entities\UserHostmask;
+use library\user\DoctrineUserHostmaskRepo;
 use library\user\DoctrineUserRepo;
 
 #[AsCommand("user:paranoid")]
@@ -49,16 +51,24 @@ class user_paranoid extends Command
             $output->writeln("<error>usage: user:paranoid <network> <name> <on|off></error>");
             return Command::FAILURE;
         }
-        // pure property set: the IRC command also drops stored hostmasks
-        // when turning paranoid on, but the hostmask engine already
-        // skips masks owned by paranoid rows (the second line of
-        // defense for masks stored before the toggle), so the CLI
-        // leaves mask management to user:hostmask_add / user:hostmask_del
         $entityManager->persist($user);
         $entityManager->flush();
 
-        $output->writeln("Paranoid is now " . ($user->paranoid ? "on" : "off")
-            . " for {$user->name} on {$network->name}");
+        if ($user->paranoid) {
+            // paranoid forces manual auth each connect: any stored mask
+            // would keep resolving through the hostmask engine, so drop
+            // them now, exactly like the IRC .paranoid on does (the
+            // engine also skips paranoid-owned rows as a second line of
+            // defense for masks stored before the toggle)
+            $removed = $entityManager->getRepository(UserHostmask::class)->count(["user_id" => $user->id]);
+            (new DoctrineUserHostmaskRepo($entityManager))->deleteForUser($user->id);
+            $output->writeln("Paranoid is now on for {$user->name} on {$network->name}"
+                . " ($removed hostmask(s) removed)");
+        } else {
+            // off only clears the property, the same as the IRC command:
+            // whatever masks are stored stay exactly as they are
+            $output->writeln("Paranoid is now off for {$user->name} on {$network->name}");
+        }
         return Command::SUCCESS;
     }
 
