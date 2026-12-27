@@ -54,6 +54,10 @@ $application->add(new cli_cmds\server_del());
 $application->add(new cli_cmds\server_set());
 
 $application->add(new cli_cmds\user_flags());
+$application->add(new cli_cmds\user_create());
+$application->add(new cli_cmds\user_list());
+$application->add(new cli_cmds\user_show());
+$application->add(new cli_cmds\user_del());
 $application->add(new cli_cmds\user_link());
 $application->add(new cli_cmds\user_unlink());
 
