@@ -76,6 +76,12 @@ class Client extends EventEmitter
      * @var list<string>
      */
     protected array $caps = [];
+    /**
+     * IRCv3.2 multiline CAP LS accumulator: caps from `LS *` continuation
+     * lines collect here until the final line arrives (#134).
+     * @var list<string>
+     */
+    protected array $capLsBuffer = [];
 
     public function getNickHost(): ?string {
         return $this->nickHost;
@@ -889,31 +895,48 @@ class Client extends EventEmitter
                 break;
             case "CAP":
                 if($message->getArg(1) == "LS") {
+                    // IRCv3.2 multiline lists: a trailing * marks a
+                    // continuation, the list is final only on the line
+                    // without it — accumulate segments and act once (#134)
+                    if($message->getArg(2) === "*") {
+                        $this->capLsBuffer = array_merge(
+                            $this->capLsBuffer,
+                            array_filter(explode(" ", (string) $message->getArg(3)), static fn (string $c): bool => $c !== '')
+                        );
+                        break;
+                    }
                     $capsArg = $message->getArg(2);
                     if($capsArg === null) {
                         $this->log->warning("CAP LS reply missing capabilities argument", ['raw' => $e->raw]);
-                        break;
+                        // treat as an empty final list — END must still go
+                        // out or registration stalls (#134)
                     }
-                    $caps = explode(" ", $capsArg);
+                    $caps = array_unique(array_merge(
+                        $this->capLsBuffer,
+                        explode(" ", (string) $capsArg)
+                    ));
+                    $this->capLsBuffer = [];
                     $this->waitOnSasl = false;
-                    $req = false;
                     if(in_array('multi-prefix', $caps)) {
                         $this->send("CAP REQ :multi-prefix");
-                        $req = true;
                     }
                     if(in_array('account-tag', $caps)) {
                         $this->send("CAP REQ :account-tag");
-                        $req = true;
                     }
                     if(in_array('extended-join', $caps)) {
                         $this->send("CAP REQ :extended-join");
-                        $req = true;
                     }
                     if($this->saslPass != "" && in_array('sasl', $caps)) {
                         $this->send("CAP REQ :sasl");
                         $this->waitOnSasl = true;
                     }
-                    if($req && !$this->waitOnSasl) {
+                    // CAP END is mandatory once the list is final, even
+                    // with zero REQs: ircds hold registration open until
+                    // they see it, so a server offering none of our caps
+                    // must not leave the negotiation dangling (#134).
+                    // SASL is the one exception — its END waits for 903
+                    // via the ACK path below.
+                    if(!$this->waitOnSasl) {
                         $this->send("CAP END");
                     }
                 }
