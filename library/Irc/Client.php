@@ -195,6 +195,9 @@ class Client extends EventEmitter
         $this->onChannels = [];
         $this->inQ = '';
         $this->caps = [];
+        // a truncated multiline CAP LS (continuations, no final line) must
+        // not leak stale caps into the next connection's negotiation (#134)
+        $this->capLsBuffer = [];
         //WHO replies can never arrive on a dead connection; resolve pending
         //whox futures with whatever entries they collected (possibly none)
         foreach (array_keys($this->whoxPending) as $token) {
@@ -934,8 +937,8 @@ class Client extends EventEmitter
                     // with zero REQs: ircds hold registration open until
                     // they see it, so a server offering none of our caps
                     // must not leave the negotiation dangling (#134).
-                    // SASL is the one exception — its END waits for 903
-                    // via the ACK path below.
+                    // SASL is the one exception — its END is deferred to
+                    // the CAP ACK path below.
                     if(!$this->waitOnSasl) {
                         $this->send("CAP END");
                     }
